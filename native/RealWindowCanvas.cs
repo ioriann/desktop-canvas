@@ -171,7 +171,6 @@ internal sealed class RealWindowCanvas : Form
     {
         base.OnShown(e);
         tray.Visible = true;
-        miniMap.Show(this);
         SyncLayout();
         if (windows.Any(window => window.Target.ProcessName == "chrome"))
             StartChromeZoom();
@@ -794,6 +793,16 @@ internal sealed class RealWindowCanvas : Form
             }
         }
         RefreshMap();
+
+        if (!Visible || closing)
+            return;
+        if (HasMaximizedWindow())
+        {
+            miniMap.HomeMenu?.Close();
+            miniMap.Hide();
+        }
+        else if (!miniMap.Visible)
+            miniMap.Show(this);
     }
 
     private void PruneClosedWindows()

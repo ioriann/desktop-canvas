@@ -958,6 +958,8 @@ internal static class SelfTest
         canvas.Show();
         Application.DoEvents();
         PanChord input = canvas.PanChordInput!;
+        MiniMap map = canvas.OwnedForms.OfType<MiniMap>().Single();
+        Require(map.Visible, "the minimap starts visible for a normal AoD");
         Rectangle original = window.Bounds;
 
         foreach (Native.Region button in new[] { Native.Region.Minimize, Native.Region.Maximize, Native.Region.Close })
@@ -968,6 +970,8 @@ internal static class SelfTest
             SendMessageW(target.Handle, 0x0112, 0xF030, 0); // SC_MAXIMIZE
             Application.DoEvents();
             Require(Native.IsZoomed(target.Handle), "the native maximize command still works");
+            PumpMessagesUntil(() => !Native.IsWindowVisible(map.Handle),
+                "maximizing an AoD hides the minimap window");
             Point maximized = FindCaptionButton(target, button);
             if (button == Native.Region.Maximize)
             {
@@ -985,13 +989,15 @@ internal static class SelfTest
                 Require(input.Handle(0x0201, maximized) && input.Handle(0x0202, maximized),
                     $"maximized {button} is handled by the canvas input hook");
             }
-            PumpMessagesUntil(() => window.WindowState == FormWindowState.Normal && window.Bounds == original,
-                $"{button} restores the original AoD rectangle and leaves the window open");
+            PumpMessagesUntil(() => window.WindowState == FormWindowState.Normal && window.Bounds == original &&
+                Native.IsWindowVisible(map.Handle),
+                $"{button} restores the original AoD rectangle and the minimap");
         }
 
         using Form outsider = new() { WindowState = FormWindowState.Maximized };
         outsider.Show();
-        Application.DoEvents();
+        canvas.DescribeDimensions();
+        Require(map.Visible, "a maximized unselected window does not hide the minimap");
         Native.Candidate unselected = new(outsider.Handle, target.ProcessId, "unselected", "test");
         Point unrelatedClose = FindCaptionButton(unselected, Native.Region.Close);
         Require(!input.Handle(0x0201, unrelatedClose) && !input.Handle(0x0202, unrelatedClose),
@@ -1001,7 +1007,7 @@ internal static class SelfTest
         SendMessageW(target.Handle, 0x0112, 0xF120, 0);
         SendMessageW(target.Handle, 0x0112, 0xF060, 0); // SC_CLOSE
         Require(window.IsDisposed, "a normal AoD can still close");
-        Console.WriteLine("PASS: maximized AoD caption buttons restore placement, while normal and unselected windows retain native actions.");
+        Console.WriteLine("PASS: maximizing an AoD hides the minimap; all restore buttons bring it back with the original placement.");
     }
 
     private static Point FindCaptionButton(Native.Candidate target, Native.Region button)
