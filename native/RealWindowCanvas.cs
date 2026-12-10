@@ -1,5 +1,3 @@
-using System.Runtime.InteropServices;
-
 namespace DesktopCanvas;
 
 internal sealed class RealWindowCanvas : Form
@@ -10,7 +8,7 @@ internal sealed class RealWindowCanvas : Form
     internal const string DefaultHomeFront = "after-z";
 
     internal sealed record Options(bool RespectWindowLimits = false, bool KeepWindowSize = false,
-        string HomeFront = DefaultHomeFront, bool ShowStatusBar = true);
+        string HomeFront = DefaultHomeFront);
 
     private sealed class Window(Native.Candidate target, Native.Placement original, RectangleF world, Rectangle actual)
     {
@@ -31,8 +29,6 @@ internal sealed class RealWindowCanvas : Form
     private readonly Options options;
     private readonly CanvasBackdrop? wallpaper;
     private readonly MiniMap miniMap;
-    private readonly StatusBar statusBar;
-    private readonly Action<string>? statusTrace;
     private readonly string homePath;
     private readonly Dictionary<uint, Icon?> icons = [];
     private readonly HashSet<nint> chordTargets = [];
@@ -50,9 +46,6 @@ internal sealed class RealWindowCanvas : Form
     private readonly Func<nint, bool, bool> markFullscreen;
     private ImmersiveLayer? immersiveLayer;
     private nint foregroundHook;
-    private enum ForegroundKind { Workspace, Canvas, AoD, External }
-    private ForegroundKind foregroundKind;
-    private nint foregroundAoD;
     private bool fullscreenMarked;
     private Rectangle worldBounds;
     private Viewport view = Viewport.Home;
@@ -69,18 +62,17 @@ internal sealed class RealWindowCanvas : Form
 
     internal RealWindowCanvas(Rectangle workArea, IReadOnlyList<Native.Candidate> targets, Options? options = null,
         string? homePath = null, ImmersiveLayout? immersive = null, Func<nint, bool, bool>? markFullscreen = null,
-        CanvasBackdrop? backdrop = null, Action<string>? statusTrace = null, StatusBar.Services? statusServices = null)
+        CanvasBackdrop? backdrop = null)
     {
         this.workArea = workArea;
         normalArea = workArea;
         this.immersive = immersive;
         this.markFullscreen = markFullscreen ?? ImmersiveLayout.MarkFullscreen;
         this.options = options ?? new();
-        this.statusTrace = statusTrace;
         this.homePath = homePath ?? HomePosition.DefaultPath;
         home = HomePosition.Load(this.homePath);
         windowEvent = OnWindowEvent;
-        foregroundEvent = (_, _, _, _, _, _, _) => RefreshWorkspaceForeground(Native.GetForegroundWindow());
+        foregroundEvent = (_, _, _, _, _, _, _) => RefreshImmersive(Native.GetForegroundWindow());
         Text = $"DCA {Program.BuildVersion} — 実ウィンドウ";
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
@@ -104,17 +96,12 @@ internal sealed class RealWindowCanvas : Form
         });
         menu.Items.Add("AoDの寸法を確認", null, (_, _) => ShowDimensions());
         menu.Items.Add("終了して窓位置を復元", null, (_, _) => Close());
-        statusBar = new(menu, statusTrace, statusServices);
         tray = new() { Icon = SystemIcons.Application, Text = "Desktop Canvas", ContextMenuStrip = menu };
         tray.DoubleClick += (_, _) => ReturnToCanvas();
         layoutTimer.Tick += (_, _) =>
         {
             if (pan is null && chordPan is null)
                 SyncLayout();
-            if (foregroundHook == 0)
-                RefreshWorkspaceForeground(Native.GetForegroundWindow());
-            else
-                UpdateWorkspaceChrome();
         };
         viewTimer.Tick += (_, _) => FlushView(paintPanImmediately: true);
     }
@@ -185,14 +172,10 @@ internal sealed class RealWindowCanvas : Form
         base.OnShown(e);
         tray.Visible = true;
         miniMap.Show(this);
-        statusBar.Place(workArea);
-        const uint foreground = 3; // EVENT_SYSTEM_FOREGROUND
-        foregroundHook = Native.SetWinEventHook(foreground, foreground, 0, foregroundEvent, 0, 0, 0);
         SyncLayout();
         if (windows.Any(window => window.Target.ProcessName == "chrome"))
             StartChromeZoom();
         RaiseWindows();
-        RefreshWorkspaceForeground(Native.GetForegroundWindow(), restoreWindows: false);
         moveSizeHook = Native.SetWinEventHook(Native.MoveSizeStart, Native.MoveSizeEnd, 0, windowEvent, 0, 0, 0);
         if (moveSizeHook == 0)
             tray.ShowBalloonTip(5000, "DCA", "窓の手動移動・リサイズをキャンバスに反映できません。",
@@ -216,49 +199,10 @@ internal sealed class RealWindowCanvas : Form
             EnableImmersive(layout);
     }
 
-    protected override void WndProc(ref Message message)
+    protected override void OnActivated(EventArgs e)
     {
-        // Panning exposed canvas behind an AoD does not require activating the background.
-        if (message.Msg == 0x0021 && foregroundKind == ForegroundKind.AoD) // WM_MOUSEACTIVATE
-        {
-            message.Result = 3; // MA_NOACTIVATE
-            return;
-        }
-        base.WndProc(ref message);
-        if (message.Msg == 0x0046 && message.LParam != 0 && !closing) // WM_WINDOWPOSCHANGING
-            KeepCanvasBehindAoDs(message.LParam);
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct WindowPosition
-    {
-        internal nint Window, After;
-        internal int X, Y, Width, Height;
-        internal uint Flags;
-    }
-
-    private void KeepCanvasBehindAoDs(nint data)
-    {
-        WindowPosition position = Marshal.PtrToStructure<WindowPosition>(data);
-        if ((position.Flags & Native.PreserveZOrder) != 0 || position.After == 1 || windows.Count == 0)
-            return;
-
-        // Windows walks the Z order from front to back. Leave an already-safe insertion point alone.
-        nint lowestAoD = 0;
-        for (nint window = Native.GetWindow(position.Window, 0); window != 0; window = Native.GetWindow(window, 2))
-        {
-            if (window == position.After)
-                lowestAoD = 0;
-            if (windows.Any(candidate => candidate.Target.Handle == window &&
-                IsVisible(window) && Native.IsTarget(candidate.Target)))
-                lowestAoD = window;
-        }
-        if (lowestAoD == 0 || position.After == lowestAoD)
-            return;
-
-        position.After = lowestAoD;
-        Marshal.StructureToPtr(position, data, false);
-        statusTrace?.Invoke("canvas kept behind AoD");
+        base.OnActivated(e);
+        BeginInvoke(RaiseWindows);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -271,6 +215,8 @@ internal sealed class RealWindowCanvas : Form
 
     private void EnableImmersive(ImmersiveLayout layout)
     {
+        const uint foreground = 3; // EVENT_SYSTEM_FOREGROUND
+        foregroundHook = Native.SetWinEventHook(foreground, foreground, 0, foregroundEvent, 0, 0, 0);
         if (foregroundHook != 0)
         {
             ResizeWorkspace(layout.Screen);
@@ -278,7 +224,7 @@ internal sealed class RealWindowCanvas : Form
             if (fullscreenMarked)
             {
                 immersiveLayer = new ImmersiveLayer(layout.Taskbar, DrawImmersiveLayer);
-                UpdateWorkspaceChrome();
+                RefreshImmersive(Native.GetForegroundWindow());
                 return;
             }
         }
@@ -294,7 +240,6 @@ internal sealed class RealWindowCanvas : Form
         view = view.Pan(workArea.X - area.X, workArea.Y - area.Y);
         workArea = area;
         Bounds = area;
-        statusBar.Place(area);
         SyncLayout();
         RaiseWindows();
         Invalidate();
@@ -309,54 +254,19 @@ internal sealed class RealWindowCanvas : Form
         wallpaper?.Draw(graphics, view, canvas);
     }
 
-    internal void RefreshWorkspaceForeground(nint foreground, bool restoreWindows = true)
+    internal void RefreshImmersive(nint foreground)
     {
-        if (closing)
+        if (closing || immersiveLayer is not { } layer)
             return;
         nint owner = Native.RootOwner(foreground);
-        if (foreground == 0 || Native.GetWindowThreadProcessId(foreground, out _) == 0 ||
-            statusBar.OwnsPopup(foreground) || statusBar.OwnsPopup(owner) ||
-            (miniMap.HomeMenu is { IsHandleCreated: true } popup && foreground == popup.Handle))
-        {
-            // A menu can briefly take foreground, or foreground can be unset during a handoff.
-            statusTrace?.Invoke("foreground transient");
-            UpdateWorkspaceChrome();
-            return;
-        }
-
-        Window? activeAoD = windows.Find(window =>
-            (window.Target.Handle == foreground || window.Target.Handle == owner) &&
-            Native.IsTarget(window.Target));
-        ForegroundKind previous = foregroundKind;
-        foregroundKind = foreground == Handle ? ForegroundKind.Canvas :
-            activeAoD is not null ? ForegroundKind.AoD :
-            owner == Handle ? ForegroundKind.Workspace : ForegroundKind.External;
-        foregroundAoD = activeAoD?.Target.Handle ?? 0;
-        statusTrace?.Invoke($"foreground {previous} -> {foregroundKind}");
-        if (foregroundKind is ForegroundKind.Canvas or ForegroundKind.AoD)
-            statusBar.SetInputWindow(foreground);
-        if (restoreWindows && previous == ForegroundKind.External && foregroundKind == ForegroundKind.Canvas)
-            RaiseWindows();
-        UpdateWorkspaceChrome();
-    }
-
-    private void UpdateWorkspaceChrome()
-    {
-        if (closing)
-            return;
-        bool active = foregroundKind != ForegroundKind.External && !Native.IsIconic(Handle);
-        bool show = options.ShowStatusBar && active && (foregroundAoD == 0 || !Native.IsZoomed(foregroundAoD));
-        if (show && !statusBar.Visible)
-            statusBar.Show(this);
-        else if (!show && statusBar.Visible)
-            statusBar.Hide();
-        if (immersiveLayer is { } layer)
-        {
-            if (active && !layer.Visible)
-                layer.ShowOverTaskbar();
-            else if (!active && layer.Visible)
-                layer.Hide();
-        }
+        bool active = foreground != 0 && (foreground == Handle || owner == Handle ||
+            (miniMap.HomeMenu is { IsHandleCreated: true } popup && foreground == popup.Handle) ||
+            windows.Any(window => (window.Target.Handle == foreground || window.Target.Handle == owner) &&
+                Native.IsTarget(window.Target)));
+        if (active && !layer.Visible)
+            layer.ShowOverTaskbar();
+        else if (!active && layer.Visible)
+            layer.Hide();
     }
 
     private void DisableImmersive()
@@ -368,6 +278,11 @@ internal sealed class RealWindowCanvas : Form
 
     private void StopImmersive()
     {
+        if (foregroundHook != 0)
+        {
+            Native.UnhookWinEvent(foregroundHook);
+            foregroundHook = 0;
+        }
         immersiveLayer?.Dispose();
         immersiveLayer = null;
         if (fullscreenMarked)
@@ -1036,7 +951,6 @@ internal sealed class RealWindowCanvas : Form
     internal void ReturnToCanvas()
     {
         Activate();
-        RefreshWorkspaceForeground(Native.GetForegroundWindow(), restoreWindows: false);
         RaiseWindows();
     }
 
@@ -1044,7 +958,6 @@ internal sealed class RealWindowCanvas : Form
     {
         if (closing)
             return;
-        statusTrace?.Invoke("aod restack");
         Dictionary<nint, bool> selected = windows
             .Where(window => Native.IsTarget(window.Target) && IsVisible(window.Target.Handle))
             .ToDictionary(window => window.Target.Handle, window => window.IsOversized);
@@ -1072,7 +985,6 @@ internal sealed class RealWindowCanvas : Form
         if (e.Cancel)
             return;
         closing = true;
-        StopWatchingForeground();
         StopImmersive();
         StopPanChord();
         StopChromeZoom();
@@ -1080,7 +992,6 @@ internal sealed class RealWindowCanvas : Form
         layoutTimer.Stop();
         viewTimer.Stop();
         miniMap.Hide();
-        statusBar.Hide();
         tray.Visible = false;
         List<string> failed = [];
         foreach (Window window in windows)
@@ -1105,14 +1016,6 @@ internal sealed class RealWindowCanvas : Form
             Native.UnhookWinEvent(moveSizeHook);
             moveSizeHook = 0;
         }
-    }
-
-    private void StopWatchingForeground()
-    {
-        if (foregroundHook == 0)
-            return;
-        Native.UnhookWinEvent(foregroundHook);
-        foregroundHook = 0;
     }
 
     private void StartChromeZoom()
@@ -1147,7 +1050,6 @@ internal sealed class RealWindowCanvas : Form
     {
         if (disposing)
         {
-            StopWatchingForeground();
             StopImmersive();
             StopPanChord();
             StopChromeZoom();
@@ -1155,7 +1057,6 @@ internal sealed class RealWindowCanvas : Form
             layoutTimer.Dispose();
             viewTimer.Dispose();
             miniMap.Dispose();
-            statusBar.Dispose();
             foreach (Icon? icon in icons.Values)
                 icon?.Dispose();
             tray.Dispose();

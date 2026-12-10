@@ -363,16 +363,17 @@ internal static class Native
     internal static int NormalizePointer(int offset, int length) =>
         (int)((2L * offset + 1) * 65536 / (2L * length));
 
-    internal static bool ReplayPanButton(MouseButtons button, bool sendDown, bool sendUp)
+    internal static uint ReplayPanButton(MouseButtons button, PanChord.ReplayAction action)
     {
         Input down = new() { Mouse = new MouseInput { Flags = button == MouseButtons.Right ? 0x0008u : 0x0002u } };
         Input up = new() { Mouse = new MouseInput { Flags = button == MouseButtons.Right ? 0x0010u : 0x0004u } };
-        Input[] inputs = sendDown ? (sendUp ? [down, up] : [down]) : [up];
-        int size = Marshal.SizeOf<Input>();
-        uint sent = SendInput((uint)inputs.Length, inputs, size);
-        if (sendDown && sendUp && sent == 1)
-            return SendInput(1, [up], size) == 1;
-        return sent == inputs.Length;
+        Input[] inputs = action switch
+        {
+            PanChord.ReplayAction.Down => [down],
+            PanChord.ReplayAction.Up => [up],
+            _ => [down, up],
+        };
+        return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>());
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -409,7 +410,7 @@ internal static class Native
     [DllImport("user32")] internal static extern bool IsWindowVisible(nint window);
     [DllImport("user32")] internal static extern bool IsIconic(nint window);
     [DllImport("user32")] internal static extern bool IsZoomed(nint window);
-    [DllImport("user32")] internal static extern uint GetWindowThreadProcessId(nint window, out uint processId);
+    [DllImport("user32")] private static extern uint GetWindowThreadProcessId(nint window, out uint processId);
     [DllImport("user32", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int GetWindowTextW(nint window, StringBuilder text, int length);
     [DllImport("user32")] internal static extern bool GetWindowRect(nint window, out Rect rect);

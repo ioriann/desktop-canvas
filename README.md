@@ -9,7 +9,7 @@ Desktop Canvas is an experimental Windows workspace for arranging and navigating
 .NET 10 SDK を入れた Windows x64 環境で、リポジトリのルートから次を実行します。
 
 ```powershell
-dotnet publish .\native\DesktopCanvas.csproj -c Release -r win-x64 --self-contained true -o .\native\out\0.3.0-preview.36
+dotnet publish .\native\DesktopCanvas.csproj -c Release -r win-x64 --self-contained true -o .\native\out\0.3.0-preview.37
 .\Start-DCA.cmd
 ```
 
@@ -23,7 +23,7 @@ dotnet publish .\native\DesktopCanvas.csproj -c Release -r win-x64 --self-contai
 - ズームは実ウィンドウの寸法を変えるため、文字やアプリ内部のUIはウィンドウと同じ比率では拡縮しません。
 - 窓の最小・最大サイズや入力方法はアプリによって異なります。左右同時押しの前後に短い右クリックが押しっぱなしのようになる問題を調査中です。
 - 既定の起動ではWindows標準のタスクバーを使用します。独自のステータスバーと全画面化は試作段階です。
-- ダブルクリック後の応答停止に対処しました。隔離テストは済んでいます。実アプリでの再検証は進行中です。
+- ダブルクリックで起きる応答停止に対処しました。隔離テストと実機での繰り返し操作で症状は再発しませんでした。別のPCでの動作は未確認です。
 
 ## 開発
 
@@ -32,7 +32,7 @@ dotnet publish .\native\DesktopCanvas.csproj -c Release -r win-x64 --self-contai
 ビルド後、隔離デスクトップで自己テストを実行できます。
 
 ```powershell
-$p = Start-Process -FilePath .\native\out\0.3.0-preview.36\DesktopCanvas.exe -ArgumentList '--self-test' -Wait -PassThru
+$p = Start-Process -FilePath .\native\out\0.3.0-preview.37\DesktopCanvas.exe -ArgumentList '--self-test' -Wait -PassThru
 $p.ExitCode
 ```
 

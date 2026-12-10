@@ -5,11 +5,21 @@ namespace DesktopCanvas;
 
 internal sealed class PanChord : IDisposable
 {
+    internal enum ReplayAction { Down, Up, Click }
+
+    private sealed class ReplayPress(MouseButtons button, nint target)
+    {
+        internal MouseButtons Button { get; } = button;
+        internal nint Target { get; } = target;
+        internal bool DownSent { get; set; }
+    }
+
     private const int CombineMilliseconds = 100;
     private readonly Func<Point, MouseButtons, nint> targetAt;
-    private readonly Func<MouseButtons, bool, bool, bool> replay;
+    private readonly Func<MouseButtons, ReplayAction, uint> replay;
     private readonly Action<Action> post;
     private readonly Func<Point, nint> rootAt;
+    private readonly Func<Point> cursorPosition;
     private readonly Action<Point> start;
     private readonly Action<Point> move;
     private readonly Action<Point> finish;
@@ -17,33 +27,36 @@ internal sealed class PanChord : IDisposable
     private readonly Func<bool, Point, bool>? handleCaptionButton;
     private readonly Native.MouseHook callback;
     private readonly System.Windows.Forms.Timer timer = new() { Interval = CombineMilliseconds };
+    private readonly Queue<(ReplayPress Press, ReplayAction Action)> replayQueue = new();
+    private readonly Dictionary<MouseButtons, ReplayPress> deferredPresses = new();
     private (MouseButtons Button, Point Point, nint Target, long Time)? pending;
     private MouseButtons passed;
     private MouseButtons swallowed;
-    private readonly Queue<(MouseButtons Button, bool Down, bool Up, nint Target)> replays = new();
-    private MouseButtons deferredButtons;
-    private nint replayTarget;
-    private bool replaying;
-    private bool disposed;
     private bool dragging;
     private bool disabled;
+    private bool disposed;
+    private bool replayPosted;
+    private bool draining;
+    private int hookDepth;
     private nint hook;
 
-    internal PanChord(Func<Point, MouseButtons, nint> targetAt, Func<MouseButtons, bool, bool, bool> replay,
+    internal PanChord(Func<Point, MouseButtons, nint> targetAt, Func<MouseButtons, ReplayAction, uint> replay,
         Action<Action> post, Action<Point> start, Action<Point> move, Action<Point> finish, Action replayFailed,
-        Func<bool, Point, bool>? handleCaptionButton = null, Func<Point, nint>? rootAt = null)
+        Func<bool, Point, bool>? handleCaptionButton = null, Func<Point, nint>? rootAt = null,
+        Func<Point>? cursorPosition = null)
     {
         this.targetAt = targetAt;
         this.replay = replay;
         this.post = post;
         this.rootAt = rootAt ?? Native.RootWindowAt;
+        this.cursorPosition = cursorPosition ?? (() => Cursor.Position);
         this.start = start;
         this.move = move;
         this.finish = finish;
         this.replayFailed = replayFailed;
         this.handleCaptionButton = handleCaptionButton;
         callback = OnMouse;
-        timer.Tick += (_, _) => ReleasePending(Cursor.Position, false);
+        timer.Tick += (_, _) => ReleasePending(this.cursorPosition(), false);
     }
 
     internal bool Installed => hook != 0;
@@ -52,13 +65,22 @@ internal sealed class PanChord : IDisposable
 
     private nint OnMouse(int code, nuint message, nint data)
     {
-        if (code == 0 && (Marshal.ReadInt32(data, 12) & 1) == 0) // LLMHF_INJECTED
+        hookDepth++;
+        try
         {
-            Point point = new(Marshal.ReadInt32(data), Marshal.ReadInt32(data, sizeof(int)));
-            if (Handle((uint)message, point))
-                return 1;
+            if (code == 0 && (Marshal.ReadInt32(data, 12) & 1) == 0) // LLMHF_INJECTED
+            {
+                Point point = new(Marshal.ReadInt32(data), Marshal.ReadInt32(data, sizeof(int)));
+                if (Handle((uint)message, point))
+                    return 1;
+            }
+            return Native.CallNextHookEx(hook, code, message, data);
         }
-        return Native.CallNextHookEx(hook, code, message, data);
+        finally
+        {
+            hookDepth--;
+            PostReplay();
+        }
     }
 
     internal bool Handle(uint message, Point point)
@@ -105,18 +127,20 @@ internal sealed class PanChord : IDisposable
             return true;
         }
 
+        if (down && deferredPresses.ContainsKey(button))
+            return true;
+        if (!down && deferredPresses.Remove(button, out ReplayPress? deferred))
+        {
+            passed &= ~button;
+            EnqueueReplay(deferred, ReplayAction.Up);
+            return true;
+        }
+
         if (button == MouseButtons.Left && handleCaptionButton?.Invoke(down, point) == true)
             return true;
 
         if (!down)
         {
-            if ((deferredButtons & button) != 0)
-            {
-                deferredButtons &= ~button;
-                passed &= ~button;
-                QueueReplay(button, down: false, up: true, replayTarget);
-                return true;
-            }
             if (pending?.Button == button)
             {
                 ReleasePending(point, true);
@@ -143,16 +167,6 @@ internal sealed class PanChord : IDisposable
             ReleasePending(point, false);
         }
 
-        if (replaying || replays.Count != 0)
-        {
-            passed |= button;
-            if (disabled || rootAt(point) != replayTarget)
-                return false;
-            deferredButtons |= button;
-            QueueReplay(button, down: true, up: false, replayTarget);
-            return true;
-        }
-
         nint target = !disabled && passed == MouseButtons.None ? targetAt(point, button) : 0;
         if (target != 0)
         {
@@ -160,7 +174,17 @@ internal sealed class PanChord : IDisposable
             timer.Start();
             return true;
         }
+
         passed |= button;
+        if (!disabled && deferredPresses.Count != 0)
+        {
+            nint root = rootAt(point);
+            if (deferredPresses.Values.Any(press => press.Target == root))
+            {
+                DeferDown(button, root);
+                return true;
+            }
+        }
         return false;
     }
 
@@ -174,72 +198,100 @@ internal sealed class PanChord : IDisposable
             passed |= first.Button;
         if (rootAt(point) != first.Target)
             return;
-        if (!includeUp)
-            deferredButtons |= first.Button;
-        replayTarget = first.Target;
-        QueueReplay(first.Button, down: true, up: includeUp, first.Target);
+        if (includeUp)
+            EnqueueReplay(new ReplayPress(first.Button, first.Target), ReplayAction.Click);
+        else
+            DeferDown(first.Button, first.Target);
     }
 
-    private void QueueReplay(MouseButtons button, bool down, bool up, nint target)
+    private void DeferDown(MouseButtons button, nint target)
     {
-        bool postReplay = !replaying && replays.Count == 0;
-        replays.Enqueue((button, down, up, target));
-        if (postReplay)
-            post(FlushReplays);
+        ReplayPress press = new(button, target);
+        deferredPresses.Add(button, press);
+        EnqueueReplay(press, ReplayAction.Down);
     }
 
-    private void FlushReplays()
+    private void EnqueueReplay(ReplayPress press, ReplayAction action)
     {
-        if (disposed || replaying)
+        replayQueue.Enqueue((press, action));
+        PostReplay();
+    }
+
+    private void PostReplay()
+    {
+        if (disposed || draining || replayPosted || hookDepth != 0 || replayQueue.Count == 0)
             return;
-        replaying = true;
-        MouseButtons sentDown = MouseButtons.None;
+        replayPosted = true;
+        post(DrainReplays);
+    }
+
+    private void DrainReplays()
+    {
+        replayPosted = false;
+        if (disposed || draining || hookDepth != 0)
+            return;
+        draining = true;
         try
         {
-            while (!disposed && replays.TryDequeue(out var next))
+            while (replayQueue.TryDequeue(out var next))
             {
-                if (next.Down && rootAt(Cursor.Position) != next.Target)
-                    continue;
-                if (!next.Down && (sentDown & next.Button) == 0)
-                    continue;
-                if (!replay(next.Button, next.Down, next.Up))
+                ReplayPress press = next.Press;
+                if (next.Action == ReplayAction.Up)
                 {
-                    disabled = true;
-                    replayFailed();
+                    ReleaseSentDown(press);
                     continue;
                 }
-                if (next.Up)
-                    sentDown &= ~next.Button;
-                else
-                    sentDown |= next.Button;
+
+                if (!disposed && !disabled && rootAt(cursorPosition()) == press.Target)
+                {
+                    uint sent = replay(press.Button, next.Action);
+                    press.DownSent = sent == 1;
+                    if (next.Action == ReplayAction.Click && press.DownSent)
+                        ReleaseSentDown(press);
+                    else if (sent == 0)
+                        DisableAfterFailure();
+                }
+
+                if (deferredPresses.GetValueOrDefault(press.Button) == press)
+                    deferredPresses.Remove(press.Button);
             }
         }
         finally
         {
-            if (disposed)
-            {
-                // Closing can discard an up that arrived while an injected down was in flight.
-                MouseButtons released = sentDown & ~deferredButtons;
-                if ((released & MouseButtons.Left) != 0)
-                    replay(MouseButtons.Left, false, true);
-                if ((released & MouseButtons.Right) != 0)
-                    replay(MouseButtons.Right, false, true);
-            }
-            replaying = false;
-            deferredButtons = MouseButtons.None;
-            replayTarget = 0;
+            draining = false;
         }
+    }
+
+    private void ReleaseSentDown(ReplayPress press)
+    {
+        if (!press.DownSent)
+            return;
+        press.DownSent = false;
+        if (replay(press.Button, ReplayAction.Up) == 0 && replay(press.Button, ReplayAction.Up) == 0)
+            DisableAfterFailure();
+    }
+
+    private void DisableAfterFailure()
+    {
+        if (disabled)
+            return;
+        disabled = true;
+        replayFailed();
     }
 
     public void Dispose()
     {
         disposed = true;
-        replays.Clear();
+        pending = null;
         if (hook != 0)
         {
             Native.UnhookWindowsHookEx(hook);
             hook = 0;
         }
         timer.Dispose();
+        deferredPresses.Clear();
+        // A drain in progress must still deliver releases for any presses it already sent.
+        if (!draining)
+            replayQueue.Clear();
     }
 }

@@ -165,8 +165,7 @@ internal static class SelfTest
                     TestLayout();
                     TestNative();
                     TestRealWindowCanvas();
-                    TestDeferredPanReplay();
-                    TestCanvasStaysBehindAoD();
+                    TestPanReplay();
                     TestAddWindows();
                     TestMaximizedCaptionButtons();
                     TestExplorerCaptionButtons();
@@ -175,7 +174,6 @@ internal static class SelfTest
                     TestMiniMapNavigation();
                     TestHomeForegroundModes();
                     TestImmersiveMode();
-                    TestStatusBar();
                 }
                 catch (Exception exception)
                 {
@@ -497,190 +495,6 @@ internal static class SelfTest
             "closing DCA restores both original placements");
         Console.WriteLine("PASS: real window zoom, min/max sizes, map outlines, dimensions report and restore.");
         TestAutomaticExpansion(first, second, left, right, originalLeft.Bounds, originalRight.Bounds);
-    }
-
-    private static void TestStatusBar()
-    {
-        using Form aod = new() { StartPosition = FormStartPosition.Manual,
-            Bounds = new Rectangle(40, 100, 320, 230), ShowInTaskbar = false };
-        using Form second = new() { StartPosition = FormStartPosition.Manual,
-            Bounds = new Rectangle(125, 160, 340, 230), ShowInTaskbar = false };
-        using Form other = new() { ShowInTaskbar = false };
-        aod.Show();
-        second.Show();
-        other.Show();
-        Rectangle area = new(0, 0, 800, 600);
-        Native.Candidate target = new(aod.Handle, (uint)Environment.ProcessId, "Status test", "test");
-        Native.Candidate another = new(second.Handle, (uint)Environment.ProcessId, "Second status test", "test");
-        List<string> trace = [];
-        int muteChanges = 0;
-        string? settings = null;
-        StatusBar.Services services = new((volume, toggle) =>
-        {
-            if (toggle)
-                Interlocked.Increment(ref muteChanges);
-            return new SoundStatus(volume ?? 50, Volatile.Read(ref muteChanges) % 2 != 0);
-        }, uri => settings = uri);
-        using RealWindowCanvas canvas = new(area, [target, another], statusTrace: trace.Add, statusServices: services);
-        canvas.Show();
-        Application.DoEvents();
-        canvas.RefreshWorkspaceForeground(aod.Handle);
-        StatusBar bar = canvas.OwnedForms.OfType<StatusBar>().Single();
-        var controls = bar.Controls.OfType<FlowLayoutPanel>().Single().Controls;
-        Require(bar.Visible && area.Contains(bar.Bounds) && bar.Top < 24 && bar.Right > area.Right - 24 &&
-            bar.Width < area.Width / 2, $"the compact bar is in the upper right: {bar.Bounds}");
-        using Bitmap overlay = new(bar.Width, bar.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
-        using (Graphics graphics = Graphics.FromImage(overlay))
-            bar.DrawStatus(graphics);
-        Require(overlay.GetPixel(0, 0).A == 0 && overlay.GetPixel(4, bar.Height / 2).A == 0,
-            "the status display has no filled background");
-        Require(new[] { "workspace", "input", "network", "sound", "clock" }.All(key => controls[key] is Button) &&
-            controls["clock"]!.Text.Length >= 8, "the bar contains live date/time and status buttons");
-        nint foreground = Native.GetForegroundWindow();
-        Require(SendMessageW(bar.Handle, 0x0021, 0, 0) == 3 && Native.GetForegroundWindow() == foreground,
-            "the bar does not take focus on mouse activation");
-        var originalBar = bar.Bounds;
-        Require(canvas.MoveCanvas(Viewport.Home.Pan(30, 25)) && bar.Bounds == originalBar,
-            "panning the canvas does not move the bar");
-        canvas.RefreshWorkspaceForeground(other.Handle);
-        Require(!bar.Visible, "the bar hides for unrelated applications");
-        aod.WindowState = FormWindowState.Maximized;
-        canvas.RefreshWorkspaceForeground(aod.Handle);
-        Require(Native.IsZoomed(aod.Handle) && !bar.Visible, "the bar leaves maximized title controls unobstructed");
-        aod.WindowState = FormWindowState.Normal;
-        canvas.RefreshWorkspaceForeground(aod.Handle);
-        Require(bar.Visible, "the bar returns to the restored AoD");
-        Button clock = (Button)controls["clock"]!;
-        Point hit = new(clock.Width / 2, clock.Height / 2);
-        Require(Native.OwnsPoint(bar.Handle, clock.PointToScreen(hit)), "the layered bar has a native mouse hit area");
-        Point padding = bar.PointToScreen(new Point(1, bar.Height / 2));
-        Require(!Native.OwnsPoint(bar.Handle, padding), "the transparent padding does not consume clicks");
-        PumpMessagesUntil(() => trace.Contains("status snapshot changed"),
-            "the test status snapshot has been presented");
-        bool firstAboveSecond = IsAbove(aod.Handle, second.Handle);
-        trace.Clear();
-        foreground = Native.GetForegroundWindow();
-        ClickStatusButton(clock);
-        Require(bar.Popup.Visible && bar.Popup.Items.OfType<ToolStripControlHost>()
-            .Any(item => item.Control is MonthCalendar), "the clock opens its calendar");
-        canvas.RefreshWorkspaceForeground(bar.Popup.Handle);
-        canvas.RefreshWorkspaceForeground(0);
-        Require(bar.InputWindow == aod.Handle, "transient popup windows do not become the IME target");
-        bar.Popup.Close(ToolStripDropDownCloseReason.AppClicked);
-        Require(Native.GetForegroundWindow() == foreground, "opening and dismissing the calendar preserves foreground");
-
-        Button sound = (Button)controls["sound"]!;
-        ClickStatusButton(sound);
-        Require(bar.Popup.Visible && bar.Popup.Items.OfType<ToolStripControlHost>()
-            .Any(item => item.Control is TrackBar), "the audio popup opens with the injected endpoint");
-        bar.Popup.Items[0].PerformClick();
-        Require(muteChanges == 1 && !bar.Popup.Visible, "choosing Mute runs the command and dismisses the popup");
-        canvas.RefreshWorkspaceForeground(0);
-        canvas.RefreshWorkspaceForeground(aod.Handle);
-        long idle = System.Diagnostics.Stopwatch.GetTimestamp();
-        PumpMessagesUntil(() => System.Diagnostics.Stopwatch.GetElapsedTime(idle).TotalMilliseconds > 1100,
-            "the status refresh timer has run while idle");
-        Require(!trace.Any(line => line is "bar shown" or "bar hidden" or "aod restack") &&
-            IsAbove(aod.Handle, second.Handle) == firstAboveSecond, "popup selection and idle refresh do not restack or hide");
-
-        ClickStatusButton(sound);
-        bar.Popup.Items[^1].PerformClick();
-        Require(settings == "ms-settings:sound" && bar.Visible, "launch request alone does not hide the overlay");
-        canvas.RefreshWorkspaceForeground(other.Handle);
-        canvas.RefreshWorkspaceForeground(0);
-        canvas.RefreshWorkspaceForeground(other.Handle);
-        Require(!bar.Visible && trace.Count(line => line == "bar hidden") == 1,
-            "a confirmed switch to external settings hides only once");
-        canvas.RefreshWorkspaceForeground(canvas.Handle);
-        canvas.RefreshWorkspaceForeground(canvas.Handle);
-        Require(bar.Visible && trace.Count(line => line == "bar shown") == 1 &&
-            trace.Count(line => line == "aod restack") == 1, "returning from another application restacks once");
-
-        trace.Clear();
-        ClickStatusButton((Button)controls["workspace"]!);
-        Require(bar.WorkspaceMenu.Visible, "the workspace popup opens");
-        bar.WorkspaceMenu.Items[0].PerformClick();
-        Application.DoEvents();
-        Require(trace.Count(line => line == "aod restack") == 1, "explicit ReturnToCanvas restacks once");
-        canvas.Close();
-        Require(bar.IsDisposed, "the bar is disposed with the canvas");
-        Console.WriteLine("PASS: status hit testing, menu commands, idle, foreground transitions and exactly-once restack.");
-    }
-
-    private static void TestDeferredPanReplay()
-    {
-        Queue<Action> dispatched = new();
-        List<(bool Down, bool Up)> sent = [];
-        using Form window = new();
-        nint target = window.Handle;
-        PanChord? chord = null;
-        bool reentered = false;
-        bool insideReplay = false;
-        Point at = new(20, 20);
-        using (chord = new((_, _) => target, (_, down, up) =>
-        {
-            Require(!insideReplay, "mouse hook must not call replay recursively");
-            insideReplay = true;
-            sent.Add((down, up));
-            if (!reentered)
-            {
-                reentered = true;
-                Require(chord!.Handle(0x0201, at) && chord.Handle(0x0202, at),
-                    "physical second click dispatched during replay remains in order");
-            }
-            insideReplay = false;
-            return true;
-        }, dispatched.Enqueue, _ => { }, _ => { }, _ => { },
-            () => throw new InvalidOperationException("Replay failed"), rootAt: _ => target))
-        {
-            Require(chord.Handle(0x0201, at) && chord.Handle(0x0202, at), "single click queued by mouse hook");
-            Require(sent.Count == 0 && dispatched.Count == 1, "mouse hook returns before replay");
-            dispatched.Dequeue()();
-            Require(sent.SequenceEqual([(true, true), (true, false), (false, true)]) && dispatched.Count == 0,
-                "each click is replayed in down/up order after the hook returns");
-            sent.Clear();
-            Require(chord.Handle(0x0201, at), "drag press is deferred");
-            chord.Handle(0x0200, new Point(150, 150));
-            Require(chord.Handle(0x0202, at), "early drag release stays queued with its press");
-            dispatched.Dequeue()();
-            Require(sent.SequenceEqual([(true, false), (false, true)]), "early release does not leave a held button");
-        }
-        Console.WriteLine("PASS: deferred pan replay never reenters SendInput and preserves early up/down order.");
-    }
-
-    private static void TestCanvasStaysBehindAoD()
-    {
-        using Form first = new() { StartPosition = FormStartPosition.Manual,
-            Bounds = new Rectangle(70, 130, 280, 210), ShowInTaskbar = false };
-        using Form second = new() { StartPosition = FormStartPosition.Manual,
-            Bounds = new Rectangle(215, 210, 300, 200), ShowInTaskbar = false };
-        first.Show();
-        second.Show();
-        uint pid = (uint)Environment.ProcessId;
-        using RealWindowCanvas canvas = new(new Rectangle(0, 0, 800, 600),
-            [new(first.Handle, pid, "first", "test"), new(second.Handle, pid, "second", "test")]);
-        canvas.Show();
-        Application.DoEvents();
-        bool firstAboveSecond = IsAbove(first.Handle, second.Handle);
-        Require(IsAbove(first.Handle, canvas.Handle) && IsAbove(second.Handle, canvas.Handle),
-            "AoDs start in front of the canvas");
-
-        const uint flags = Native.PreserveLocation | Native.PreserveSize | Native.NoActivate;
-        Require(Native.SetWindowPos(canvas.Handle, 0, 0, 0, 0, 0, flags), "request raising the canvas");
-        Require(canvas.MoveCanvas(Viewport.Home.Pan(50, 20)) && first.Bounds.Location == new Point(120, 150),
-            "the AoD still moves when the canvas receives a raise request");
-        Require(IsAbove(first.Handle, canvas.Handle) && IsAbove(second.Handle, canvas.Handle) &&
-            Native.OwnsPoint(first.Handle, new Point(145, 172)), "panning keeps AoDs visible and clickable");
-        Require(IsAbove(first.Handle, second.Handle) == firstAboveSecond, "AoD stacking order is preserved");
-        canvas.Close();
-        Console.WriteLine("PASS: raising the background cannot cover AoDs during pan.");
-    }
-
-    private static void ClickStatusButton(Button button)
-    {
-        Point hit = new(button.Width / 2, button.Height / 2);
-        SendMouse(button.Handle, 0x0201, 1, hit);
-        SendMouse(button.Handle, 0x0202, 0, hit);
     }
 
     private static void TestFixedWindowSize()
@@ -1281,27 +1095,119 @@ internal static class SelfTest
         Require(input.Handle(0x0205, withinAod) && input.Handle(0x0202, withinAod), "a second pan can finish normally");
         PumpMessagesUntil(() => window.Bounds == original, "the reverse pan restores the initial location");
 
-        List<(MouseButtons Button, bool IncludeUp)> replays = [];
-        Queue<Action> replayTasks = new();
+        List<(MouseButtons Button, PanChord.ReplayAction Action)> replays = [];
+        Queue<Action> posted = new();
         using PanChord isolated = new((point, _) => Native.OwnsPoint(window.Handle, point) ? window.Handle : 0,
-            (button, _, includeUp) => { replays.Add((button, includeUp)); return true; }, replayTasks.Enqueue,
+            (button, action) => { replays.Add((button, action)); return action == PanChord.ReplayAction.Click ? 2u : 1u; },
+            posted.Enqueue,
             _ => throw new InvalidOperationException("single clicks should not pan"), _ => { }, _ => { },
-            () => throw new InvalidOperationException("test replay should not fail"), rootAt: _ => window.Handle);
-        Require(isolated.Handle(0x0201, withinAod) && isolated.Handle(0x0202, withinAod), "left click queues");
-        replayTasks.Dequeue()();
-        Require(isolated.Handle(0x0204, withinAod) && isolated.Handle(0x0205, withinAod), "right click queues");
-        replayTasks.Dequeue()();
-        Require(replays.SequenceEqual([(MouseButtons.Left, true), (MouseButtons.Right, true)]),
-            "quick left and right clicks replay balanced down-up pairs");
+            () => throw new InvalidOperationException("test replay should not fail"), cursorPosition: () => withinAod);
+        Require(isolated.Handle(0x0201, withinAod) && isolated.Handle(0x0202, withinAod) &&
+            isolated.Handle(0x0204, withinAod) && isolated.Handle(0x0205, withinAod) && replays.Count == 0 &&
+            posted.Count == 1, "quick left and right clicks queue a single drain");
+        posted.Dequeue()();
+        Require(replays.SequenceEqual([(MouseButtons.Left, PanChord.ReplayAction.Click),
+            (MouseButtons.Right, PanChord.ReplayAction.Click)]), "quick clicks replay balanced down-up pairs");
         Require(isolated.Handle(0x0201, withinAod), "a potential single drag initially waits for a chord");
         isolated.Handle(0x0200, end);
-        replayTasks.Dequeue()();
-        Require(replays[^1] == (MouseButtons.Left, false) && !isolated.Handle(0x0202, end),
-            "moving beyond the drag threshold replays the first down and passes the release");
+        posted.Dequeue()();
+        Require(replays[^1] == (MouseButtons.Left, PanChord.ReplayAction.Down) && !isolated.Handle(0x0202, end),
+            "crossing the drag threshold replays the press and leaves later releases to Windows");
         Require(!isolated.Handle(0x0204, new Point(-50, -50)) && !isolated.Handle(0x0201, withinAod) &&
             !isolated.Handle(0x0202, withinAod) && !isolated.Handle(0x0205, new Point(-50, -50)),
             "a chord that begins outside DCA stays native");
         Console.WriteLine("PASS: two-button pan in both orders, single-click release, native drag and scope.");
+    }
+
+    private static void TestPanReplay()
+    {
+        const uint down = 0x0201, up = 0x0202, move = 0x0200;
+        Point inside = new(20, 20), outside = new(500, 500);
+        Point cursor = inside;
+        nint RootAt(Point point) => point == outside ? 2 : 1;
+        Queue<Action> posted = new();
+        List<PanChord.ReplayAction> replays = [];
+        int reportedFailures = 0;
+        PanChord Create(Func<PanChord.ReplayAction, uint> send) => new(
+            (point, _) => point == outside ? 0 : RootAt(point),
+            (_, action) => { replays.Add(action); return send(action); }, posted.Enqueue,
+            _ => throw new InvalidOperationException("single clicks must not pan"), _ => { }, _ => { },
+            () => reportedFailures++, rootAt: RootAt, cursorPosition: () => cursor);
+
+        PanChord? reentrant = null;
+        using (reentrant = Create(action =>
+        {
+            Require(action == PanChord.ReplayAction.Click, "quick clicks are replayed as complete pairs");
+            if (replays.Count == 1)
+            {
+                Require(reentrant!.Handle(down, inside) && reentrant.Handle(up, inside),
+                    "a second click arriving during replay stays captured");
+                Require(replays.Count == 1 && posted.Count == 0, "the second replay does not enter the first");
+            }
+            return 2;
+        }))
+        {
+            Require(reentrant.Handle(down, inside) && reentrant.Handle(up, inside) &&
+                replays.Count == 0 && posted.Count == 1, "capture returns before any replay");
+            posted.Dequeue()();
+            Require(replays.SequenceEqual([PanChord.ReplayAction.Click, PanChord.ReplayAction.Click]),
+                "both clicks are sent in order");
+        }
+
+        replays.Clear();
+        using (PanChord routing = Create(action => action == PanChord.ReplayAction.Click ? 2u : 1u))
+        {
+            Require(routing.Handle(down, inside), "drag press is captured");
+            routing.Handle(move, new Point(100, 100));
+            Require(routing.Handle(up, inside), "release before dispatch remains paired");
+            posted.Dequeue()();
+            Require(replays.SequenceEqual([PanChord.ReplayAction.Down, PanChord.ReplayAction.Up]),
+                "an early release follows its press");
+            replays.Clear();
+            Require(routing.Handle(down, inside) && routing.Handle(up, inside), "second click queues");
+            cursor = outside;
+            posted.Dequeue()();
+            Require(replays.Count == 0, "an unsent click is cancelled when the pointer leaves its target");
+            cursor = inside;
+        }
+
+        using (PanChord partial = Create(_ => 1))
+        {
+            Require(partial.Handle(down, inside) && partial.Handle(up, inside), "partial-click case queues");
+            posted.Dequeue()();
+            Require(replays.SequenceEqual([PanChord.ReplayAction.Click, PanChord.ReplayAction.Up]) &&
+                reportedFailures == 0, "partial native click is finished with a release");
+        }
+
+        replays.Clear();
+        using (PanChord failed = Create(_ => 0))
+        {
+            Require(failed.Handle(down, inside) && failed.Handle(up, inside), "failure case queues");
+            posted.Dequeue()();
+            Require(reportedFailures == 1 && !failed.Handle(down, inside) && !failed.Handle(up, inside),
+                "replay failure disables interception and lets native clicks through");
+        }
+
+        replays.Clear();
+        PanChord? closing = null;
+        using (closing = Create(action =>
+        {
+            if (action == PanChord.ReplayAction.Down)
+            {
+                cursor = outside;
+                Require(closing!.Handle(up, outside), "release remains paired across a window boundary");
+                closing.Dispose();
+            }
+            return 1;
+        }))
+        {
+            Require(closing.Handle(down, inside), "closing case captures the press");
+            closing.Handle(move, new Point(100, 100));
+            posted.Dequeue()();
+            Require(replays.SequenceEqual([PanChord.ReplayAction.Down, PanChord.ReplayAction.Up]),
+                "closing during an in-flight down preserves its queued release");
+        }
+        Console.WriteLine("PASS: pan mouse replay returns before injection, serializes clicks, and balances releases.");
     }
 
     private static void TestHomeForegroundModes()
@@ -1380,19 +1286,19 @@ internal static class SelfTest
             Application.DoEvents();
             Require(canvas.Bounds == screen && marks.SequenceEqual([true]) && aod.Bounds == original,
                 "immersive mode extends the workspace without moving the AoD");
-            canvas.RefreshWorkspaceForeground(canvas.Handle);
+            canvas.RefreshImmersive(canvas.Handle);
             ImmersiveLayer layer = Application.OpenForms.OfType<ImmersiveLayer>().Single();
             Require(layer.Visible && layer.Bounds == taskbar,
                 $"the strip covers the taskbar while the canvas is active, actual {layer.Bounds}");
             Require(Native.OwnsPoint(layer.Handle, new Point(18, 220)),
                 $"the strip owns the taskbar hit area, hit HWND {Native.RootWindowAt(new Point(18, 220))}, strip {layer.Handle}");
-            canvas.RefreshWorkspaceForeground(aod.Handle);
+            canvas.RefreshImmersive(aod.Handle);
             Require(layer.Visible, "an active AoD keeps the strip visible");
             Require(Native.OwnsPoint(aod.Handle, new Point(180, 170)),
                 $"native AoD input away from the taskbar, hit {Native.RootWindowAt(new Point(180, 170))}, AoD {aod.Handle}, DCA {canvas.Handle}");
-            canvas.RefreshWorkspaceForeground(other.Handle);
+            canvas.RefreshImmersive(other.Handle);
             Require(!layer.Visible, "switching to an unrelated window hides the strip");
-            canvas.RefreshWorkspaceForeground(aod.Handle);
+            canvas.RefreshImmersive(aod.Handle);
             Require(layer.Visible, "returning to an AoD restores the strip");
 
             MiniMap map = canvas.OwnedForms.OfType<MiniMap>().Single();
@@ -1408,7 +1314,7 @@ internal static class SelfTest
         {
             canvas.Show();
             Application.DoEvents();
-            canvas.RefreshWorkspaceForeground(canvas.Handle);
+            canvas.RefreshImmersive(canvas.Handle);
             ImmersiveLayer layer = Application.OpenForms.OfType<ImmersiveLayer>().Single();
             Require(canvas.MoveCanvas(Viewport.Home.Pan(100, 32)) && aod.Bounds != original,
                 "the AoD moves in the fullscreen workspace");

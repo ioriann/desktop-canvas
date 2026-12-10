@@ -41,12 +41,8 @@ internal static class Program
             if (args.Contains("--immersive") && immersive is null)
                 MessageBox.Show("標準タスクバーの位置を取得できなかったため、通常表示で開始します。", "Desktop Canvas");
             RealWindowCanvas.Options options = new(RespectWindowLimits: args.Contains("--respect-window-limits"),
-                KeepWindowSize: args.Contains("--keep-window-size"), HomeFront: homeFront,
-                ShowStatusBar: args.Contains("--status-bar") && !args.Contains("--no-status-bar"));
-            using StatusTrace? statusTrace = args.Contains("--status-trace") ? StatusTrace.Start() : null;
-            Action<string>? trace = statusTrace is null ? null : statusTrace.Write;
-            using RealWindowCanvas workspace = new(screen.WorkingArea, picker.SelectedWindows, options,
-                immersive: immersive, statusTrace: trace);
+                KeepWindowSize: args.Contains("--keep-window-size"), HomeFront: homeFront);
+            using RealWindowCanvas workspace = new(screen.WorkingArea, picker.SelectedWindows, options, immersive: immersive);
             if (workspace.WindowCount == 0)
             {
                 MessageBox.Show("選んだ窓を配置できませんでした。窓を表示してから選び直してください。",
