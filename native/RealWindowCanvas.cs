@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace DesktopCanvas;
 
 internal sealed class RealWindowCanvas : Form
@@ -6,9 +8,10 @@ internal sealed class RealWindowCanvas : Form
     private const int PanUpdateInterval = 16;
     private const int ZoomUpdateInterval = 48;
     internal const string DefaultHomeFront = "after-z";
+    internal const WallpaperMode DefaultWallpaper = WallpaperMode.SpaceProcedural;
 
     internal sealed record Options(bool RespectWindowLimits = false, bool KeepWindowSize = false,
-        string HomeFront = DefaultHomeFront);
+        string HomeFront = DefaultHomeFront, WallpaperMode Wallpaper = DefaultWallpaper);
 
     private sealed class Window(Native.Candidate target, Native.Placement original, RectangleF world, Rectangle actual)
     {
@@ -28,6 +31,9 @@ internal sealed class RealWindowCanvas : Form
     private Rectangle workArea;
     private readonly Options options;
     private readonly CanvasBackdrop? wallpaper;
+    private readonly WebWallpaperBackdrop? webWallpaper;
+    private readonly System.Windows.Forms.Timer? wallpaperTimer;
+    private readonly Stopwatch? wallpaperClock;
     private readonly MiniMap miniMap;
     private readonly string homePath;
     private readonly Dictionary<uint, Icon?> icons = [];
@@ -62,7 +68,8 @@ internal sealed class RealWindowCanvas : Form
 
     internal RealWindowCanvas(Rectangle workArea, IReadOnlyList<Native.Candidate> targets, Options? options = null,
         string? homePath = null, ImmersiveLayout? immersive = null, Func<nint, bool, bool>? markFullscreen = null,
-        CanvasBackdrop? backdrop = null)
+        CanvasBackdrop? backdrop = null, string? webWallpaperProfile = null,
+        bool webWallpaperOffline = false)
     {
         this.workArea = workArea;
         normalArea = workArea;
@@ -79,7 +86,13 @@ internal sealed class RealWindowCanvas : Form
         Bounds = workArea;
         DoubleBuffered = true;
         BackColor = SystemColors.Desktop;
-        wallpaper = backdrop ?? CanvasBackdrop.Load(workArea.Size);
+        wallpaper = backdrop ?? CanvasBackdrop.Load(workArea.Size, this.options.Wallpaper);
+        if (wallpaper?.IsAnimated == true)
+        {
+            wallpaperClock = new Stopwatch();
+            wallpaperTimer = new() { Interval = 67 };
+            wallpaperTimer.Tick += (_, _) => AnimateWallpaper();
+        }
         miniMap = new(workArea, Jump, ConfirmExit, this.options.KeepWindowSize ? "実窓サイズ固定" : null,
             FrameSelection, ZoomFromMap, GoHome, SaveHome, PanFromMap, HandleHomeMenuStage,
             immersive.HasValue ? DisableImmersive : null, ShowAddWindows) { TopMost = true };
@@ -97,6 +110,15 @@ internal sealed class RealWindowCanvas : Form
         menu.Items.Add("AoDの寸法を確認", null, (_, _) => ShowDimensions());
         menu.Items.Add("終了して窓位置を復元", null, (_, _) => Close());
         tray = new() { Icon = SystemIcons.Application, Text = "Desktop Canvas", ContextMenuStrip = menu };
+        if (this.options.Wallpaper == WallpaperMode.WebDemo)
+            webWallpaper = new WebWallpaperBackdrop(message =>
+            {
+                if (closing || IsDisposed)
+                    return;
+                tray.ShowBalloonTip(5000, "DCA", $"Web壁紙デモの代わりに静止壁紙を表示します。{message}",
+                    ToolTipIcon.Warning);
+                Invalidate();
+            }, RaiseWindows, webWallpaperProfile, webWallpaperOffline);
         tray.DoubleClick += (_, _) => ReturnToCanvas();
         layoutTimer.Tick += (_, _) =>
         {
@@ -109,6 +131,10 @@ internal sealed class RealWindowCanvas : Form
     internal int WindowCount => windows.Count;
     internal Viewport CurrentView => view;
     internal PanChord? PanChordInput => panChord;
+    internal WebWallpaperBackdrop? WebWallpaper => webWallpaper;
+    internal bool WallpaperDetailPending => wallpaper?.HasPendingDetail == true;
+    internal double WallpaperFrameSeconds { get; private set; }
+    internal event Action? WallpaperPainted;
 
     private bool RegisterWindow(Native.Candidate target, bool adding = false)
     {
@@ -196,6 +222,8 @@ internal sealed class RealWindowCanvas : Form
         layoutTimer.Start();
         if (immersive is { } layout)
             EnableImmersive(layout);
+        if (webWallpaper is not null)
+            _ = webWallpaper.StartAsync(Handle);
     }
 
     protected override void OnActivated(EventArgs e)
@@ -207,7 +235,41 @@ internal sealed class RealWindowCanvas : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
-        wallpaper?.Draw(e.Graphics, view, e.ClipRectangle);
+        if (webWallpaper?.IsVisible != true && wallpaper is not null)
+        {
+            wallpaper.Prepare(view, ClientSize, RedrawWallpaper);
+            wallpaper.Draw(e.Graphics, view, e.ClipRectangle, WallpaperFrameSeconds);
+        }
+        WallpaperPainted?.Invoke();
+    }
+
+    private void RedrawWallpaper()
+    {
+        Invalidate();
+        immersiveLayer?.Invalidate();
+    }
+
+    private void AnimateWallpaper()
+    {
+        if (closing || !Visible || HasMaximizedWindow())
+        {
+            SetWallpaperAnimation(false);
+            return;
+        }
+        WallpaperFrameSeconds = wallpaperClock!.Elapsed.TotalSeconds;
+        if (pan is null && chordPan is null && pendingView is null && manualEdit is null)
+            RedrawWallpaper();
+    }
+
+    private void SetWallpaperAnimation(bool running)
+    {
+        if (wallpaperTimer is null || wallpaperTimer.Enabled == running)
+            return;
+        if (running)
+            wallpaperClock!.Start();
+        else
+            wallpaperClock!.Stop();
+        wallpaperTimer.Enabled = running;
     }
 
     private Viewport StartingView => Viewport.Home.Pan(normalArea.X - workArea.X, normalArea.Y - workArea.Y);
@@ -250,7 +312,7 @@ internal sealed class RealWindowCanvas : Form
         canvas.Offset(-workArea.X, -workArea.Y);
         graphics.Clear(BackColor);
         graphics.TranslateTransform(-canvas.X, -canvas.Y);
-        wallpaper?.Draw(graphics, view, canvas);
+        wallpaper?.Draw(graphics, view, canvas, WallpaperFrameSeconds);
     }
 
     internal void RefreshImmersive(nint foreground)
@@ -794,9 +856,13 @@ internal sealed class RealWindowCanvas : Form
         }
         RefreshMap();
 
-        if (!Visible || closing)
+        bool visible = Visible && !closing;
+        bool maximized = HasMaximizedWindow();
+        SetWallpaperAnimation(visible && !maximized);
+        webWallpaper?.Present(ClientRectangle, visible && !maximized);
+        if (!visible)
             return;
-        if (HasMaximizedWindow())
+        if (maximized)
         {
             miniMap.HomeMenu?.Close();
             miniMap.Hide();
@@ -1000,6 +1066,8 @@ internal sealed class RealWindowCanvas : Form
         StopWatchingWindowMoves();
         layoutTimer.Stop();
         viewTimer.Stop();
+        SetWallpaperAnimation(false);
+        webWallpaper?.Dispose();
         miniMap.Hide();
         tray.Visible = false;
         List<string> failed = [];
@@ -1065,6 +1133,8 @@ internal sealed class RealWindowCanvas : Form
             StopWatchingWindowMoves();
             layoutTimer.Dispose();
             viewTimer.Dispose();
+            wallpaperTimer?.Dispose();
+            webWallpaper?.Dispose();
             miniMap.Dispose();
             foreach (Icon? icon in icons.Values)
                 icon?.Dispose();

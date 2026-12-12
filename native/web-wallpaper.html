@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+    <title>Desktop Canvas star drift</title>
+    <style>
+        html, body, canvas { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+        canvas { display: block; }
+    </style>
+</head>
+<body>
+<canvas id="stars" aria-hidden="true"></canvas>
+<script>
+    const canvas = document.querySelector("#stars");
+    const context = canvas.getContext("2d", { alpha: false });
+    const colors = ["#5874aa", "#8299ca", "#a8c8f3", "#dbc6ed"];
+    let seed = 91;
+    function random() {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed / 4294967296;
+    }
+
+    const stars = Array.from({ length: 160 }, (_, index) => ({
+        angle: random() * Math.PI * 2,
+        radius: 0.12 + random() * 1.1,
+        speed: 0.03 + random() * 0.15,
+        size: index % 12 === 0 ? 2.2 : 0.55 + random() * 0.9,
+        color: colors[index % colors.length],
+    }));
+
+    let background;
+    function resize() {
+        // Cap the drawing buffer so the demo stays light on large or high-DPI displays.
+        const scale = Math.min(devicePixelRatio, 1600 / innerWidth, 1000 / innerHeight);
+        canvas.width = Math.max(1, Math.round(innerWidth * scale));
+        canvas.height = Math.max(1, Math.round(innerHeight * scale));
+        background = context.createRadialGradient(
+            canvas.width * 0.43, canvas.height * 0.56, 0,
+            canvas.width * 0.43, canvas.height * 0.56, Math.max(canvas.width, canvas.height) * 0.65);
+        background.addColorStop(0, "#202942");
+        background.addColorStop(0.48, "#10182e");
+        background.addColorStop(1, "#070b17");
+    }
+
+    let previous = performance.now();
+    window.dcaWallpaperFrames = 0;
+    function draw() {
+        const now = performance.now();
+        const seconds = Math.min((now - previous) / 1000, 0.075);
+        previous = now;
+        const { width, height } = canvas;
+        const sizeScale = Math.max(0.65, height / 750);
+        context.fillStyle = background;
+        context.fillRect(0, 0, width, height);
+        for (const star of stars) {
+            star.angle += star.speed * seconds;
+            const x = width * (0.43 + Math.cos(star.angle) * star.radius * 0.57);
+            const y = height * (0.56 + Math.sin(star.angle) * star.radius * 0.65);
+            context.beginPath();
+            context.fillStyle = star.color;
+            context.arc(x, y, star.size * sizeScale, 0, Math.PI * 2);
+            context.fill();
+        }
+        window.dcaWallpaperFrames++;
+    }
+
+    addEventListener("resize", resize);
+    resize();
+    setInterval(draw, 34);
+</script>
+</body>
+</html>

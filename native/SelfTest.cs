@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 
@@ -21,8 +22,26 @@ internal static class SelfTest
             Require(Viewport.Home.Zoom(Point.Empty, .01f).Scale == .25f, "zoom clamp");
             Console.WriteLine("PASS: zoom, pan, pointer mapping and thumbnail clipping.");
             TestBackdrop();
+            TestSpaceBackdrop();
             TestChromeZoomFeed().GetAwaiter().GetResult();
-            TestOnPrivateDesktop();
+            TestOnPrivateDesktop(() =>
+            {
+                TestLayout();
+                TestNative();
+                TestRealWindowCanvas();
+                TestProceduralWallpaper();
+                TestWebWallpaperFallback();
+                TestWallpaperAnimation();
+                TestPanReplay();
+                TestAddWindows();
+                TestMaximizedCaptionButtons();
+                TestExplorerCaptionButtons();
+                TestFixedWindowSize();
+                CompareZoomModes();
+                TestMiniMapNavigation();
+                TestHomeForegroundModes();
+                TestImmersiveMode();
+            });
             return 0;
         }
         catch (Exception exception)
@@ -147,7 +166,323 @@ internal static class SelfTest
         Console.WriteLine("PASS: wallpaper pixels and window geometry use the same camera.");
     }
 
-    private static void TestOnPrivateDesktop()
+    private static void TestSpaceBackdrop()
+    {
+        Size size = new(192, 108);
+        Rectangle bounds = new(Point.Empty, size);
+        using Bitmap first = new(size.Width, size.Height);
+        using Bitmap second = new(size.Width, size.Height);
+        foreach (WallpaperMode mode in new[] { WallpaperMode.SpaceStatic, WallpaperMode.SpaceTwinkle, WallpaperMode.SpaceDrift })
+        {
+            using CanvasBackdrop wallpaper = CanvasBackdrop.Load(size, mode)!;
+            using (Graphics graphics = Graphics.FromImage(first))
+                wallpaper.Draw(graphics, Viewport.Home, bounds);
+            using (Graphics graphics = Graphics.FromImage(second))
+                wallpaper.Draw(graphics, Viewport.Home.Pan(19, -13), bounds);
+            for (int y = 15; y < size.Height - 2; y++)
+            for (int x = 2; x < size.Width - 21; x++)
+                Require(first.GetPixel(x, y) == second.GetPixel(x + 19, y - 13),
+                    "space wallpaper pans with its stars");
+
+            using (Graphics graphics = Graphics.FromImage(second))
+                wallpaper.Draw(graphics, Viewport.Home.Pan(size.Width, -size.Height), bounds, seconds: 7);
+            bool changed = false;
+            for (int y = 2; y < size.Height - 2 && !changed; y++)
+            for (int x = 2; x < size.Width - 2 && !changed; x++)
+                changed = first.GetPixel(x, y) != second.GetPixel(x, y);
+            Require(changed == wallpaper.IsAnimated, "only animated stars change over time");
+        }
+        Console.WriteLine("PASS: space wallpaper follows the camera, tiles periodically, and animates only when requested.");
+    }
+
+    private static void TestWallpaperAnimation()
+    {
+        Rectangle area = new(0, 0, 800, 600);
+        using Form window = new() { StartPosition = FormStartPosition.Manual, Bounds = new(35, 55, 420, 310) };
+        window.Show();
+        Native.Candidate target = new(window.Handle, (uint)Environment.ProcessId, "AoD", "test");
+        foreach (WallpaperMode mode in new[] { WallpaperMode.SpaceStatic, WallpaperMode.SpaceTwinkle, WallpaperMode.SpaceDrift })
+        {
+            using RealWindowCanvas canvas = new(area, [target], new(Wallpaper: mode));
+            canvas.Show();
+            if (mode == WallpaperMode.SpaceStatic)
+            {
+                PumpFor(180);
+                Require(canvas.WallpaperFrameSeconds == 0, "static wallpaper has no animation clock");
+            }
+            else
+            {
+                PumpMessagesUntil(() => canvas.WallpaperFrameSeconds > 0, "wallpaper animates while visible");
+                window.WindowState = FormWindowState.Maximized;
+                canvas.DescribeDimensions();
+                double pausedAt = canvas.WallpaperFrameSeconds;
+                PumpFor(180);
+                Require(canvas.WallpaperFrameSeconds == pausedAt, "maximizing an AoD pauses wallpaper animation");
+                window.WindowState = FormWindowState.Normal;
+                PumpMessagesUntil(() => canvas.WallpaperFrameSeconds > pausedAt,
+                    "restoring the AoD resumes wallpaper animation");
+            }
+            canvas.Close();
+        }
+        Console.WriteLine("PASS: static space wallpaper stays still and both animations pause during maximization.");
+    }
+
+    private static void TestProceduralWallpaper()
+    {
+        WallpaperMode? defaultMode = Program.ParseWallpaper([]);
+        Require(defaultMode == WallpaperMode.SpaceProcedural && new RealWindowCanvas.Options().Wallpaper == defaultMode,
+            "normal startup selects the procedural wallpaper");
+        Require(Program.ParseWallpaper(["--wallpaper=system"]) == WallpaperMode.System,
+            "the tiled Windows wallpaper is still available on request");
+        Require(Program.ParseWallpaper(["--wallpaper=space-procedural"]) == defaultMode,
+            "explicitly selecting the procedural wallpaper matches normal startup");
+        Size size = new(800, 560);
+        Rectangle bounds = new(Point.Empty, size);
+        using Form window = new() { StartPosition = FormStartPosition.Manual, Bounds = new(35, 55, 420, 310) };
+        window.Show();
+        Native.Candidate target = new(window.Handle, (uint)Environment.ProcessId, "AoD", "test");
+        using RealWindowCanvas canvas = new(bounds, [target], new(Wallpaper: defaultMode!.Value));
+        bool preparedDetail = false;
+        canvas.WallpaperPainted += () => preparedDetail |= canvas.WallpaperDetailPending;
+        canvas.Show();
+        canvas.Refresh();
+        Require(preparedDetail, "the default workspace paints procedural wallpaper and prepares detail");
+        PumpMessagesUntil(() => !canvas.WallpaperDetailPending, "the default wallpaper finishes visible detail");
+        using CanvasBackdrop wallpaper = CanvasBackdrop.Load(size, WallpaperMode.SpaceProcedural)!;
+        using Bitmap origin = new(size.Width, size.Height);
+        using Bitmap moved = new(size.Width, size.Height);
+        void Render(Bitmap output, Viewport view)
+        {
+            wallpaper.Prepare(view, size, () => { });
+            PumpMessagesUntil(() => !wallpaper.HasPendingDetail, "procedural wallpaper finishes visible detail");
+            using Graphics graphics = Graphics.FromImage(output);
+            wallpaper.Draw(graphics, view, bounds);
+        }
+        Viewport negative = Viewport.Home.Pan(61, 47);
+        Render(origin, negative);
+        Render(moved, negative.Pan(-29, -13));
+        for (int y = 36; y < 500; y += 23)
+        for (int x = 40; x < 740; x += 29)
+            Require(origin.GetPixel(x, y) == moved.GetPixel(x - 29, y - 13),
+                "the same world point keeps its color when panning across the origin");
+        Render(moved, negative.Pan(-768, 0));
+        Require(Enumerable.Range(0, 16).Count(i => origin.GetPixel(300 + i, 260) != moved.GetPixel(300 + i, 260)) > 8,
+            "successive wallpaper chunks contain different scenery");
+        Render(moved, negative.Zoom(Point.Empty, .25f));
+        Render(moved, negative);
+        Require(origin.GetPixel(360, 282) == moved.GetPixel(360, 282),
+            "returning from 25 percent restores the same wallpaper");
+        for (int y = 120; y < 400; y += 27)
+        {
+            Color left = moved.GetPixel(60, y);
+            Color right = moved.GetPixel(61, y);
+            Require(Math.Abs(left.B - right.B) <= 4, "the cloud color stays continuous across the chunk edge");
+        }
+        canvas.Close();
+        Console.WriteLine("PASS: default procedural wallpaper preserves world positions and does not repeat chunks; system override is available.");
+    }
+
+    private static void TestWebWallpaperFallback()
+    {
+        Require(Program.ParseWallpaper(["--wallpaper=web-demo"]) == WallpaperMode.WebDemo,
+            "the documented web wallpaper argument selects the local demo");
+        string profileFile = Path.GetTempFileName();
+        try
+        {
+            using Form window = new() { StartPosition = FormStartPosition.Manual, Bounds = new(35, 55, 420, 310) };
+            window.Show();
+            Native.Candidate target = new(window.Handle, (uint)Environment.ProcessId, "AoD", "test");
+            using RealWindowCanvas canvas = new(new Rectangle(0, 0, 800, 600), [target],
+                new(Wallpaper: WallpaperMode.WebDemo), webWallpaperProfile: profileFile);
+            canvas.Show();
+            PumpMessagesUntil(() => canvas.WebWallpaper?.Failure is not null,
+                "an unusable WebView profile reports a fallback", seconds: 5);
+            Require(canvas.WebWallpaper?.IsVisible == false && canvas.Visible &&
+                canvas.MoveCanvas(Viewport.Home.Pan(20, 0), paintPanImmediately: true),
+                "the procedural fallback leaves the canvas and panning available");
+            canvas.Close();
+        }
+        finally { File.Delete(profileFile); }
+        Console.WriteLine("PASS: an unavailable web wallpaper environment falls back to the procedural wallpaper.");
+    }
+
+    internal static int RunWallpaperBenchmark(bool webWallpaperOnly = false)
+    {
+        try
+        {
+            TestOnPrivateDesktop(() => MeasureWallpapers(webWallpaperOnly));
+            return 0;
+        }
+        catch (Exception exception)
+        {
+            Console.Error.WriteLine(exception);
+            return 1;
+        }
+    }
+
+    private static void MeasureWallpapers(bool webWallpaperOnly)
+    {
+        Rectangle area = new(0, 0, 1360, 840);
+        using Process process = Process.GetCurrentProcess();
+        WallpaperMode[] modes = webWallpaperOnly ? [WallpaperMode.WebDemo] :
+            Enum.GetValues<WallpaperMode>().Where(mode => mode != WallpaperMode.WebDemo).ToArray();
+        Console.WriteLine("1360x840 at 100%, four WinForms AoDs, 120 steps of 27 px per mode and pass.");
+        Console.WriteLine("Pass,Wallpaper,Idle CPU ms/s,Median move-to-DCA-draw ms,P95 move-to-DCA-draw ms");
+        int passes = webWallpaperOnly ? 1 : 2;
+        for (int pass = 1; pass <= passes; pass++)
+        {
+            foreach (WallpaperMode mode in modes)
+            {
+                long lastMove = 0;
+                using BenchmarkWindow first = new(new(95, 65, 450, 320), MarkMove);
+                using BenchmarkWindow second = new(new(620, 65, 450, 320), MarkMove);
+                using BenchmarkWindow third = new(new(95, 465, 450, 320), MarkMove);
+                using BenchmarkWindow fourth = new(new(620, 465, 450, 320), MarkMove);
+                void MarkMove() => lastMove = Stopwatch.GetTimestamp();
+                BenchmarkWindow[] fixtures = [first, second, third, fourth];
+                foreach (BenchmarkWindow fixture in fixtures)
+                    fixture.Show();
+                var targets = fixtures.Select(fixture => new Native.Candidate(fixture.Handle,
+                    (uint)Environment.ProcessId, "Wallpaper benchmark fixture", "test")).ToArray();
+                CanvasBackdrop? backdrop = CanvasBackdrop.Load(area.Size, mode);
+                if (mode == WallpaperMode.System && backdrop is null)
+                    Console.WriteLine("System wallpaper unavailable; the workspace uses the desktop color.");
+                string? profile = webWallpaperOnly
+                    ? Path.Combine(Path.GetTempPath(), $"DCA-WebWallpaper-Probe-{Guid.NewGuid():N}") : null;
+                using RealWindowCanvas canvas = new(area, targets, new(Wallpaper: mode), backdrop: backdrop,
+                    webWallpaperProfile: profile, webWallpaperOffline: webWallpaperOnly);
+                Require(canvas.WindowCount == fixtures.Length, "the four benchmark windows are registered");
+                long lastPaint = 0;
+                canvas.WallpaperPainted += () => lastPaint = Stopwatch.GetTimestamp();
+                canvas.Show();
+                if (canvas.WebWallpaper is { } artwork)
+                {
+                    Application.DoEvents();
+                    PumpMessagesUntil(() => artwork.IsReady || artwork.Failure is not null,
+                        "the local web wallpaper starts offline or reports its fallback", seconds: 50);
+                    if (!artwork.IsReady)
+                        throw new InvalidOperationException($"Web wallpaper fallback: {artwork.Failure}");
+                    Require(!ReadBrowserValue(artwork, "navigator.onLine").GetBoolean(),
+                        "the compose probe runs with Chromium networking offline");
+                    Require(ReadBrowserValue(artwork, "window.dcaWallpaperFrames").GetInt32() >= 2,
+                        "the original Canvas 2D wallpaper draws multiple frames offline");
+                    string? documentProtocol = ReadBrowserValue(artwork, "location.protocol").GetString();
+                    ReadBrowserValue(artwork, "setTimeout(() => { location.href = 'https://example.invalid/'; }, 0); null");
+                    PumpFor(200);
+                    Require(ReadBrowserValue(artwork, "location.protocol").GetString() == documentProtocol,
+                        "the web wallpaper blocks navigation away from its local document");
+                    Require(Native.OwnsPoint(canvas.Handle, new Point(50, 40)),
+                        "the wallpaper does not replace the canvas hit target");
+                    Require(Native.OwnsPoint(first.Handle, first.PointToScreen(new Point(40, 40))),
+                        "the foreground AoD retains its hit target");
+                    Point background = new(50, 40);
+                    SendMouse(canvas.Handle, 0x0201, 1, background);
+                    SendMouse(canvas.Handle, 0x0200, 1, new Point(72, 40));
+                    SendMouse(canvas.Handle, 0x0202, 0, new Point(72, 40));
+                    PumpMessagesUntil(() => canvas.CurrentView.X == 22, "background drag pans over the web artwork");
+                    SendMouse(canvas.Handle, 0x020A, (nuint)120 << 16, background);
+                    PumpMessagesUntil(() => canvas.CurrentView.Scale > 1, "background wheel zooms over the web artwork");
+                    Require(canvas.MoveCanvas(Viewport.Home), "restore the probe viewport before measuring");
+                    first.WindowState = FormWindowState.Maximized;
+                    PumpMessagesUntil(() => !artwork.IsVisible && artwork.IsSuspended,
+                        "maximizing an AoD hides and suspends the web wallpaper");
+                    first.WindowState = FormWindowState.Normal;
+                    PumpMessagesUntil(() => artwork.IsVisible && !artwork.IsSuspended,
+                        "restoring an AoD resumes the web wallpaper");
+                    int resumedAt = ReadBrowserValue(artwork, "window.dcaWallpaperFrames").GetInt32();
+                    PumpFor(250);
+                    Require(ReadBrowserValue(artwork, "window.dcaWallpaperFrames").GetInt32() > resumedAt,
+                        "Canvas 2D frames continue after an AoD restores");
+                    Console.WriteLine("PASS: offline Canvas 2D frames, AoD hit target, pan, zoom, suspension and resumption.");
+                }
+                canvas.Update();
+                PumpMessagesUntil(() => !canvas.WallpaperDetailPending, "wallpaper cache settles before the measurement");
+
+                TimeSpan beforeCpu = process.TotalProcessorTime;
+                Dictionary<int, TimeSpan> browserBefore = BrowserCpu(canvas.WebWallpaper);
+                long start = Stopwatch.GetTimestamp();
+                PumpFor(3000);
+                double seconds = Stopwatch.GetElapsedTime(start).TotalSeconds;
+                double cpu = (process.TotalProcessorTime - beforeCpu).TotalMilliseconds /
+                    seconds;
+                if (canvas.WebWallpaper is not null)
+                {
+                    Dictionary<int, TimeSpan> browserAfter = BrowserCpu(canvas.WebWallpaper);
+                    Require(browserAfter.Count > 0 && browserAfter.Keys.ToHashSet().SetEquals(browserBefore.Keys),
+                        "the WebView2 process list stays stable during the sample");
+                    cpu += browserAfter.Sum(entry => (entry.Value - browserBefore[entry.Key]).TotalMilliseconds) / seconds;
+                }
+                double[] samples = new double[120];
+                for (int i = 0; i < samples.Length; i++)
+                {
+                    lastMove = lastPaint = 0;
+                    Viewport next = Viewport.Home.Pan(i % 2 == 0 ? -27 : 0, 0);
+                    Require(canvas.MoveCanvas(next, paintPanImmediately: true), "benchmark pan moves the viewport");
+                    if (lastPaint == 0)
+                        canvas.Update();
+                    Require(lastMove != 0 && lastPaint >= lastMove, "benchmark windows move before the wallpaper is drawn");
+                    samples[i] = Stopwatch.GetElapsedTime(lastMove, lastPaint).TotalMilliseconds;
+                    PumpFor(8);
+                }
+                Array.Sort(samples);
+                Console.WriteLine(FormattableString.Invariant(
+                    $"{pass},{mode},{cpu:F1},{(samples[59] + samples[60]) / 2:F2},{samples[113]:F2}"));
+                canvas.Close();
+            }
+            Array.Reverse(modes);
+        }
+    }
+
+    private static System.Text.Json.JsonElement ReadBrowserValue(WebWallpaperBackdrop wallpaper, string script)
+    {
+        Task<string> result = wallpaper.EvaluateAsync(script);
+        PumpMessagesUntil(() => result.IsCompleted, "the web wallpaper answers the probe");
+        using System.Text.Json.JsonDocument document = System.Text.Json.JsonDocument.Parse(result.GetAwaiter().GetResult());
+        return document.RootElement.Clone();
+    }
+
+    private static Dictionary<int, TimeSpan> BrowserCpu(WebWallpaperBackdrop? artwork)
+    {
+        Dictionary<int, TimeSpan> result = [];
+        foreach (int id in artwork?.ProcessIds.Distinct() ?? [])
+        {
+            using Process process = Process.GetProcessById(id);
+            result.Add(id, process.TotalProcessorTime);
+        }
+        return result;
+    }
+
+    private sealed class BenchmarkWindow : Form
+    {
+        private readonly Action markMove;
+
+        internal BenchmarkWindow(Rectangle bounds, Action markMove)
+        {
+            this.markMove = markMove;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            Bounds = bounds;
+        }
+
+        protected override void OnMove(EventArgs e)
+        {
+            base.OnMove(e);
+            markMove?.Invoke();
+        }
+    }
+
+    private static void PumpFor(int milliseconds)
+    {
+        long start = Stopwatch.GetTimestamp();
+        do
+        {
+            Application.DoEvents();
+            Thread.Sleep(4);
+        }
+        while (Stopwatch.GetElapsedTime(start).TotalMilliseconds < milliseconds);
+    }
+
+    private static void TestOnPrivateDesktop(Action runTests)
     {
         nint desktop = CreateDesktopW($"DesktopCanvasTest-{Guid.NewGuid():N}", 0, 0, 0, 0x01FF, 0);
         if (desktop == 0)
@@ -162,18 +497,7 @@ internal static class SelfTest
                     if (!SetThreadDesktop(desktop))
                         throw new System.ComponentModel.Win32Exception();
                     ApplicationConfiguration.Initialize();
-                    TestLayout();
-                    TestNative();
-                    TestRealWindowCanvas();
-                    TestPanReplay();
-                    TestAddWindows();
-                    TestMaximizedCaptionButtons();
-                    TestExplorerCaptionButtons();
-                    TestFixedWindowSize();
-                    CompareZoomModes();
-                    TestMiniMapNavigation();
-                    TestHomeForegroundModes();
-                    TestImmersiveMode();
+                    runTests();
                 }
                 catch (Exception exception)
                 {
@@ -1424,7 +1748,7 @@ internal static class SelfTest
         Console.WriteLine("PASS: multiple automatic expansions, single updates, minimum size, minimize and exit restore.");
     }
 
-    private static void PumpMessagesUntil(Func<bool> reached, string description)
+    private static void PumpMessagesUntil(Func<bool> reached, string description, int seconds = 2)
     {
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         do
@@ -1434,7 +1758,7 @@ internal static class SelfTest
                 return;
             Thread.Sleep(5);
         }
-        while (System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalSeconds < 2);
+        while (System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalSeconds < seconds);
         Require(reached(), description);
     }
 

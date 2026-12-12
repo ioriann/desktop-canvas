@@ -9,7 +9,7 @@ Desktop Canvas is an experimental Windows workspace for arranging and navigating
 .NET 10 SDK を入れた Windows x64 環境で、リポジトリのルートから次を実行します。
 
 ```powershell
-dotnet publish .\native\DesktopCanvas.csproj -c Release -r win-x64 --self-contained true -o .\native\out\0.3.0-preview.38
+dotnet publish .\native\DesktopCanvas.csproj -c Release -r win-x64 --self-contained true -o .\native\out\0.3.0-preview.42
 .\Start-DCA.cmd
 ```
 
@@ -17,6 +17,15 @@ dotnet publish .\native\DesktopCanvas.csproj -c Release -r win-x64 --self-contai
 2. キャンバスの余白を左ドラッグして移動、ホイールでズームします。窓の上からは左右のマウスボタンをほぼ同時に押してドラッグします。
 3. 右下のミニマップから視点を移動できます。＋で窓を追加、家ボタンの右クリックでホームを保存、左クリックでホームへ戻ります。窓を最大化している間はミニマップが隠れ、元に戻すと再表示されます。
 4. 右下の電源アイコンから終了します。窓を最大化したまま終了するには、通知領域の「終了して窓位置を復元」を選びます。通常終了時に、DCAは選んだ窓の配置を登録直前の状態へ戻します。
+
+## 壁紙を選ぶ
+
+通常起動では、キャンバスの座標に沿って静止した星空を表示します。DCAを終了してから次の引数を指定すると、壁紙を切り替えられます。
+
+- `./Start-DCA.cmd --wallpaper=system` でWindows壁紙をタイル表示します。
+- `./Start-DCA.cmd --wallpaper=web-demo` で同梱の星粒アニメーションを表示します。WindowsにWebView2ランタイムがあればオフラインで動きます。AoDの最大化中は止まり、解除で再開します。起動できない場合は静止した星空を表示します。
+
+試用ZIPから起動する場合は、代わりに `./DesktopCanvas.exe` に同じ引数を渡します。
 
 ## プレビュー版の制限
 
@@ -32,12 +41,14 @@ dotnet publish .\native\DesktopCanvas.csproj -c Release -r win-x64 --self-contai
 ビルド後、隔離デスクトップで自己テストを実行できます。
 
 ```powershell
-$p = Start-Process -FilePath .\native\out\0.3.0-preview.38\DesktopCanvas.exe -ArgumentList '--self-test' -Wait -PassThru
+$p = Start-Process -FilePath .\native\out\0.3.0-preview.42\DesktopCanvas.exe -ArgumentList '--self-test' -Wait -PassThru
 $p.ExitCode
 ```
+
+Web壁紙デモは `native/web-wallpaper.html` のCanvas 2DアニメーションをWebView2とDirectCompositionで合成します。`DesktopCanvas.exe --web-wallpaper-probe` で、隔離デスクトップと通信を無効にしたWebView2で描画、操作、停止と再開を検証できます。
 
 ## 配布とライセンス
 
 Windows x64向けの試用ZIPはGitHub Releasesから入手できます。解凍して DesktopCanvas.exe を起動します。
 
-ソースは閲覧用として公開します。DCAのソースにはオープンソースライセンスを設定していません。同梱される.NETランタイムには、その配布ライセンスと通知文書が適用されます。
+ソースは閲覧用として公開します。DCAのソースにはオープンソースライセンスを設定していません。同梱する.NETランタイムとWebView2 SDKコンポーネントのライセンス・通知文書は、ZIP内の `licenses/` を参照してください。

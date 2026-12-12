@@ -13,6 +13,10 @@ internal static class Program
     {
         if (args is ["--self-test"])
             return SelfTest.Run();
+        if (args is ["--wallpaper-benchmark"])
+            return SelfTest.RunWallpaperBenchmark();
+        if (args is ["--web-wallpaper-probe"])
+            return SelfTest.RunWallpaperBenchmark(webWallpaperOnly: true);
 
         ApplicationConfiguration.Initialize();
         if (args is ["--input-test-window"])
@@ -31,6 +35,18 @@ internal static class Program
             MessageBox.Show("--home-front=down / before / after / after-z のいずれかを指定してください。", "Desktop Canvas");
             return 1;
         }
+        WallpaperMode? wallpaper = ParseWallpaper(args);
+        if (wallpaper is null)
+        {
+            MessageBox.Show("--wallpaper=system / space-static / space-twinkle / space-drift / space-procedural / web-demo のいずれかを指定してください。",
+                "Desktop Canvas");
+            return 1;
+        }
+        if (wallpaper == WallpaperMode.WebDemo && args.Contains("--immersive"))
+        {
+            MessageBox.Show("Web壁紙デモは通常表示で試せます。--immersive を外して起動してください。", "Desktop Canvas");
+            return 1;
+        }
         using WindowPicker picker = new(screen.WorkingArea, thumbnailMode);
         if (picker.ShowDialog() != DialogResult.OK)
             return 0;
@@ -41,7 +57,7 @@ internal static class Program
             if (args.Contains("--immersive") && immersive is null)
                 MessageBox.Show("標準タスクバーの位置を取得できなかったため、通常表示で開始します。", "Desktop Canvas");
             RealWindowCanvas.Options options = new(RespectWindowLimits: args.Contains("--respect-window-limits"),
-                KeepWindowSize: args.Contains("--keep-window-size"), HomeFront: homeFront);
+                KeepWindowSize: args.Contains("--keep-window-size"), HomeFront: homeFront, Wallpaper: wallpaper.Value);
             using RealWindowCanvas workspace = new(screen.WorkingArea, picker.SelectedWindows, options, immersive: immersive);
             if (workspace.WindowCount == 0)
             {
@@ -61,6 +77,24 @@ internal static class Program
         }
         Application.Run(canvas);
         return 0;
+    }
+
+    internal static WallpaperMode? ParseWallpaper(string[] args)
+    {
+        const string WallpaperArgument = "--wallpaper=";
+        string? wallpaperArgument = args.LastOrDefault(arg => arg.StartsWith(WallpaperArgument, StringComparison.Ordinal))
+            ?[WallpaperArgument.Length..];
+        return wallpaperArgument switch
+        {
+            null => RealWindowCanvas.DefaultWallpaper,
+            "system" => WallpaperMode.System,
+            "space-static" => WallpaperMode.SpaceStatic,
+            "space-twinkle" => WallpaperMode.SpaceTwinkle,
+            "space-drift" => WallpaperMode.SpaceDrift,
+            "space-procedural" => WallpaperMode.SpaceProcedural,
+            "web-demo" => WallpaperMode.WebDemo,
+            _ => null,
+        };
     }
 
     private static Form CreateInputTestWindow()
